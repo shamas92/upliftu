@@ -1,22 +1,37 @@
-import pandas as pd
+"""Retrieval evaluation for UpliftU.
+
+Scores the SentenceTransformer retrieval against the local
+EmpatheticDialogues training split: word-overlap accuracy plus BERTScore
+(precision / recall / F1) per retrieved pair.
+
+Run:  python evaluation.py
+NOTE: BERTScore is computed inside the loop, one pair at a time, so this is
+slow on the full split — it reads only the first 10,000 rows (as the
+original did). No results are saved; the numbers print to stdout.
+"""
+
+from pathlib import Path
+
 import numpy as np
+import pandas as pd
 import torch
+from bert_score import score as bert_score
 from sentence_transformers import SentenceTransformer, util
 from sklearn.model_selection import train_test_split
-from bert_score import score as bert_score
+
+# Local copy of the EmpatheticDialogues training split, shipped in the repo.
+# (Was a hardcoded absolute Windows path in the original.)
+TRAIN_CSV = Path(__file__).parent / "empatheticdialogues" / "train.csv"
 
 # First read a few rows to check the data structure
 print("Reading first few rows to check structure...")
-sample_df = pd.read_csv(
-    r'E:\University\7th Semester\NLP\CEP\UpLiftUAi\UpLiftUAi\empatheticdialogues\train.csv',
-    nrows=100
-)
+sample_df = pd.read_csv(TRAIN_CSV, nrows=100)
 print("Column types:", sample_df.dtypes)
 print("\nFirst few rows of utterance_idx:", sample_df['utterance_idx'].head(100))
 
 # Now load the actual data with proper dtypes
 df = pd.read_csv(
-    r'E:\University\7th Semester\NLP\CEP\UpLiftUAi\UpLiftUAi\empatheticdialogues\train.csv',
+    TRAIN_CSV,
     dtype={'conv_id': str, 'utterance_idx': str},  # Force utterance_idx to be string
     nrows=10000
 )
@@ -49,19 +64,19 @@ bert_precision, bert_recall, bert_f1 = [], [], []
 for i in range(len(test_rows) - 1):
     current_row = test_rows.iloc[i]
     next_row = test_rows.iloc[i + 1]
-    
+
     if current_row['conv_id'] == next_row['conv_id'] and next_row['utterance_idx'] == current_row['utterance_idx'] + 1:
         user_input = current_row['utterance']
         true_next_utter = next_row['utterance']
         retrieved = retrieve_response(user_input, train_embeddings, train_texts, top_k=1)
         retrieved_text = retrieved[0][0]  # top-1 retrieved text
-        
+
         # Simple word overlap metric
         overlap = len(set(retrieved_text.split()).intersection(set(true_next_utter.split())))
         if overlap > 0:
             hits += 1
         total += 1
-        
+
         # BERTScore metric computation
         P, R, F1 = bert_score([retrieved_text], [true_next_utter], lang='en', verbose=True)
         bert_precision.append(P.mean().item())

@@ -1,177 +1,210 @@
-import os
-from flask import Flask, render_template, request, jsonify, session
-from dotenv import load_dotenv
-from datasets import load_dataset
-from sentence_transformers import SentenceTransformer, util
-import torch
-import re
-import requests
-from groq import Groq
+"""UpliftU — empathetic support chatbot, Streamlit version.
 
-# Load environment variables
-load_dotenv()
+Rebuild of the original Flask app (preserved in the initial commit) as a
+Streamlit chat app. The pipeline is unchanged — EmpatheticDialogues
+retrieval with SentenceTransformer all-MiniLM-L6-v2 (cosine similarity,
+threshold 0.5), then Groq llama3-8b-8192 writes the reply. See
+``chat_logic.py`` for the pipeline and for what changed vs. the original.
 
-api_key = os.environ.get("GROQ_API_KEY")
-if not api_key:
-    raise ValueError("GROQ_API_KEY is not set in the environment variables.")
+Run locally:  ``streamlit run app.py``  (needs ``GROQ_API_KEY`` set in the
+environment, or in ``.streamlit/secrets.toml``, for AI-written replies;
+without it the app still runs and answers from retrieved conversations).
+"""
 
-app = Flask(__name__)
-app.secret_key = os.urandom(24)  # Required for session management
+from __future__ import annotations
 
-# Initialize Groq API client
-client = Groq(api_key=api_key)
+import random
+from datetime import datetime
 
-# Load dataset
-dataset = load_dataset("empathetic_dialogues", trust_remote_code=True)
+import streamlit as st
 
-# --- Preprocessing Function ---
-def preprocess_text(text):
-    text = (text.replace("_comma_", ",")
-                .replace("_period_", ".")
-                .replace("_exclamation_", "!")
-                .replace("_question_", "?")
-                .replace("_quotation_", '"')
-                .replace("_apostrophe_", "'"))
-    return text.strip()
+from chat_logic import QUICK_ACTIONS, QUOTES, generate_reply, get_groq_client, load_retrieval_index
 
-# Extract fields from the dataset
-contexts = [preprocess_text(entry['context']) for entry in dataset['train']]
-responses = [preprocess_text(entry['utterance']) for entry in dataset['train']]
-emotions = [entry['context'] for entry in dataset['train']]  # Rough "emotion" label
+st.set_page_config(
+    page_title="UpliftU — Empathetic Support Chatbot",
+    page_icon="💛",
+    layout="centered",
+    initial_sidebar_state="collapsed",
+)
 
-# Load the sentence-transformer model
-model = SentenceTransformer('all-MiniLM-L6-v2')
-context_embeddings = model.encode(contexts, convert_to_tensor=True)
+# ---------------------------------------------------------------- theme ---
+CUSTOM_CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Emilys+Candy&display=swap');
+#MainMenu {visibility: hidden;}
+footer {visibility: hidden;}
+.app-header {text-align: center; margin-bottom: 0.25rem;}
+.app-header h1 {
+    font-family: 'Emilys Candy', cursive;
+    font-size: 2.6rem; letter-spacing: 2px; margin-bottom: 0;
+}
+.app-header p {color: #6b6259; margin-top: 0.1rem;}
+.quote-banner {
+    background: linear-gradient(130deg, #53316a, #933f69, #c46258, #ff8c00);
+    color: white; border-radius: 14px; padding: 14px 18px;
+    text-align: center; font-style: italic; font-size: 1.05rem;
+    margin: 0.75rem 0 1.25rem 0;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+}
+.stChatMessage {border-radius: 16px;}
+</style>
+"""
+st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
-def check_internet_connection():
-    try:
-        requests.get("https://www.google.com", timeout=5)
-        return True
-    except requests.ConnectionError:
-        return False
 
-def get_session_history():
-    if 'chat_history' not in session:
-        session['chat_history'] = []
-    return session['chat_history']
+@st.cache_resource(show_spinner=False)
+def get_index():
+    """Load dataset + embeddings once per session (see chat_logic)."""
+    return load_retrieval_index()
 
-def add_to_history(role, content):
-    history = get_session_history()
-    history.append({'role': role, 'content': content})
-    # Keep only last 10 messages for context
-    session['chat_history'] = history[-10:]
 
-def get_conversation_context():
-    history = get_session_history()
-    if not history:
-        return ""
-    context = "Recent conversation:\n"
-    for msg in history:
-        speaker = "User" if msg['role'] == 'user' else "Assistant"
-        context += f"{speaker}: {msg['content']}\n"
-    return context
+def now() -> str:
+    return datetime.now().strftime("%H:%M")
 
-# --- Similarity-based retrieval with threshold ---
-def find_best_match(user_input, threshold=0.5):
-    """
-    Returns (retrieved_response, emotion_label) if similarity is above threshold,
-    otherwise returns (None, None).
-    """
-    input_embedding = model.encode(user_input, convert_to_tensor=True)
-    cosine_scores = util.pytorch_cos_sim(input_embedding, context_embeddings)
-    best_match_score, best_match_idx = torch.max(cosine_scores, dim=1)
 
-    # Convert tensor to a Python float
-    best_match_score = best_match_score.item()
+# ------------------------------------------------------- session state ----
+if "messages" not in st.session_state:
+    st.session_state.messages = [
+        {
+            "role": "assistant",
+            "content": "Welcome to UpliftU! How can I assist you today?",
+            "time": now(),
+            "match": None,
+        }
+    ]
+if "quote" not in st.session_state:
+    # One quote per session, so it doesn't change on every rerun.
+    st.session_state.quote = random.choice(QUOTES)
 
-    if best_match_score < threshold:
-        # Skip dataset retrieval for low-similarity inputs
-        return None, None
-    else:
-        return responses[best_match_idx], emotions[best_match_idx]
+client = get_groq_client()
 
-# --- Groq refinement ---
-def refine_with_groq(user_input, retrieved_response, emotion_label):
-    system_prompt = (
-        "You are UpliftU, an empathetic support chatbot. "
-        "Your goal is to provide encouraging, emotionally intelligent, and helpful responses. "
-        "Feel free to validate the user's feelings, share understanding, and offer supportive thoughts. "
-        "When appropriate, refer back to previous messages to maintain conversation continuity. "
-        "Incorporate the provided emotion and context, but always tailor your final answer "
-        "to the user's specific situation and words."
+# ------------------------------------------------------------ sidebar -----
+with st.sidebar:
+    st.header("About UpliftU")
+    st.write(
+        "UpliftU is an empathetic support chatbot built as a HITEC University "
+        "7th-semester NLP course project (2024). It listens, finds a similar "
+        "past conversation, and lets an AI write a warm, supportive reply."
     )
-
-    conversation_context = get_conversation_context()
-
-    try:
-        messages = [
-            {"role": "system", "content": system_prompt},
+    st.subheader("How it works")
+    st.write(
+        "1. Your message is matched against the EmpatheticDialogues dataset "
+        "with a SentenceTransformer (all-MiniLM-L6-v2).\n"
+        "2. The closest match (cosine similarity ≥ 0.5) and the last 10 "
+        "messages go to Groq's Llama 3, which writes the reply.\n"
+        "3. With no match, the AI answers directly."
+    )
+    st.subheader("AI replies")
+    if client is None:
+        st.warning(
+            "No Groq API key is set, so replies come from retrieved "
+            "conversations only. Add `GROQ_API_KEY` as a Streamlit secret "
+            "to enable AI-written replies."
+        )
+    else:
+        st.success("Groq key configured — AI-written replies are on.")
+    if st.button("Start a new conversation", use_container_width=True):
+        st.session_state.messages = [
             {
-                "role": "user",
-                "content": (
-                    f"{conversation_context}\n"
-                    f"User's current message: '{user_input}'\n"
-                    f"Detected emotion: '{emotion_label}'\n"
-                    f"Retrieved response: '{retrieved_response}'\n\n"
-                    "Please provide a warm, empathetic response that maintains conversation continuity."
-                )
+                "role": "assistant",
+                "content": "Welcome to UpliftU! How can I assist you today?",
+                "time": now(),
+                "match": None,
             }
         ]
-        chat_completion = client.chat.completions.create(
-            messages=messages,
-            model="llama3-8b-8192"
+        st.rerun()
+    st.divider()
+    st.caption(
+        "Paper: “Emotional and Motivational Support Chatbot: UpliftU – A "
+        "Hybrid Retrieval and LLM-Based Approach to Empathetic Dialogue”, "
+        "Shamas Ur Rehman, Laiba Ehsan, Malik Talha Tariq, HITEC University "
+        "Taxila (2024). Full text in the repo under docs/."
+    )
+    st.caption(
+        "UpliftU is a course project, not a therapist. If you're struggling, "
+        "please talk to someone you trust or a professional."
+    )
+    st.caption("Source: https://github.com/shamas92/upliftu")
+
+
+# -------------------------------------------------------------- header ----
+st.markdown(
+    '<div class="app-header"><h1>💛 UpliftU</h1>'
+    "<p>An empathetic support chatbot — here to listen.</p></div>",
+    unsafe_allow_html=True,
+)
+st.markdown(
+    f'<div class="quote-banner">“{st.session_state.quote}”</div>',
+    unsafe_allow_html=True,
+)
+
+if client is None:
+    st.info(
+        "Running without a Groq API key — replies come from similar past "
+        "conversations. Add `GROQ_API_KEY` as a Streamlit secret for "
+        "AI-written replies."
+    )
+
+
+# ------------------------------------------------------ message helpers ---
+def render_message(msg: dict) -> None:
+    avatar = "💛" if msg["role"] == "assistant" else None
+    with st.chat_message(msg["role"], avatar=avatar):
+        st.markdown(msg["content"])
+        parts = [msg.get("time", "")]
+        match = msg.get("match")
+        if match and match.get("matched"):
+            parts.append(f"detected emotion: {match['emotion']} · similarity {match['similarity']}")
+        st.caption("  ·  ".join(p for p in parts if p))
+
+
+def handle_user_message(text: str) -> None:
+    """Append the user message, generate a reply, rerun."""
+    st.session_state.messages.append({"role": "user", "content": text, "time": now()})
+    with st.chat_message("user"):
+        st.markdown(text)
+    with st.chat_message("assistant", avatar="💛"):
+        with st.spinner("Wait… I got you!"):
+            try:
+                index = get_index()
+            except Exception as e:  # noqa: BLE001 - shown to the user
+                st.error(
+                    "I couldn't load the conversation model and dataset. "
+                    "Please check the internet connection and reload the page. "
+                    f"({e})"
+                )
+                return
+            reply, match_info = generate_reply(client, index, text, st.session_state.messages)
+    st.session_state.messages.append(
+        {"role": "assistant", "content": reply, "time": now(), "match": match_info}
+    )
+    st.rerun()
+
+
+# ------------------------------------------------------------- history ----
+for msg in st.session_state.messages:
+    render_message(msg)
+
+# --------------------------------------------------------- quick replies --
+# A fresh widget key per message count, so the chips reset after each reply.
+if st.session_state.messages and st.session_state.messages[-1]["role"] == "assistant":
+    if hasattr(st, "pills"):
+        choice = st.pills(
+            "Quick replies",
+            QUICK_ACTIONS,
+            selection_mode="single",
+            label_visibility="collapsed",
+            key=f"quick-{len(st.session_state.messages)}",
         )
-        return chat_completion.choices[0].message.content
-    except Exception as e:
-        return f"Error refining response: {str(e)}"
+        if choice:
+            handle_user_message(choice)
+    else:  # fallback for older Streamlit versions
+        cols = st.columns(len(QUICK_ACTIONS))
+        for col, action in zip(cols, QUICK_ACTIONS):
+            if col.button(action, key=f"quick-{len(st.session_state.messages)}-{action}"):
+                handle_user_message(action)
 
-def format_response(content):
-    content = content.replace("**", "")
-    content = re.sub(r"([.?!])(\s+)", r"\1\n\n", content)
-    return content.strip()
-
-@app.route('/')
-def home():
-    if 'chat_history' not in session:
-        session['chat_history'] = []
-    return render_template('index.html')
-
-@app.route('/chat', methods=['POST'])
-def chat():
-    user_input = request.json.get('user_input')
-    try:
-        if not check_internet_connection():
-            raise ConnectionError("No internet connection. Please check your connection and try again.")
-        
-        add_to_history('user', user_input)
-
-        # Attempt to find a match from the dataset
-        retrieved_response, emotion_label = find_best_match(user_input, threshold=0.5)
-        
-        if retrieved_response is None:
-            # If no suitable match, skip dataset retrieval
-            # and directly craft a prompt for the LLM (Groq)
-            # You can pass something like "No relevant dataset match found" or keep it empty.
-            final_response = refine_with_groq(user_input, "", "neutral")
-        else:
-            # Use the matched dataset response + emotion label
-            refined_response = refine_with_groq(user_input, retrieved_response, emotion_label)
-            if "Error refining response" in refined_response:
-                final_response = f"I'm here to help. Here's something I found for you:\n\n{retrieved_response}"
-            else:
-                final_response = refined_response
-
-        add_to_history('assistant', final_response)
-        formatted_response = format_response(final_response)
-
-        return jsonify({
-            "response": formatted_response,
-            "quick_replies": ["Tell me more", "Offer some advice"]
-        })
-    except ConnectionError as ce:
-        return jsonify({"response": str(ce), "quick_replies": []}), 500
-    except Exception as e:
-        return jsonify({"response": f"Error: {str(e)}", "quick_replies": []}), 500
-
-if __name__ == '__main__':
-    app.run(debug=True)
+# ------------------------------------------------------------ chat input --
+prompt = st.chat_input("I'm here to listen! Type anything you want to share.")
+if prompt:
+    handle_user_message(prompt)
