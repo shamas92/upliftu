@@ -1,0 +1,26 @@
+# Secrets — never commit these
+.env
+.streamlit/secrets.toml
+*.pem
+*.key
+
+# Archives / snapshots
+*.rar
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+myenv/
+env/
+*.egg-info/
+.pytest_cache/
+*.log
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

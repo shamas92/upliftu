@@ -1,0 +1,4 @@
+Flask==2.2.3
+groq
+werkzeug==2.2.2
+python-dotenv==0.20.0
