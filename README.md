@@ -1,8 +1,12 @@
 # UpliftU — Emotional and Motivational Support Chatbot
 
+[![CI](https://github.com/shamas92/upliftu/actions/workflows/ci.yml/badge.svg)](https://github.com/shamas92/upliftu/actions/workflows/ci.yml)
+
 An empathetic support chatbot built as a HITEC University 7th-semester NLP
 course project (2024). It listens to what you share, finds a similar past
 conversation, and lets an AI write a warm, supportive reply.
+
+![UpliftU chat interface](docs/images/upliftu-chat.jpg)
 
 ## How it works
 
@@ -61,7 +65,7 @@ message takes a while; the model is cached after that.
 
 ## Deploy to Streamlit Community Cloud
 
-1. Push this repo to GitHub (it is already there, private).
+1. Use this public GitHub repository: `shamas92/upliftu`.
 2. Go to https://share.streamlit.io → **Create app** (sign in with GitHub).
 3. Pick repository `shamas92/upliftu`, branch `main`, main file path
    `app.py`. Leave the Python version at 3.12.
